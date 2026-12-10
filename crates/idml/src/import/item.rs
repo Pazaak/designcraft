@@ -165,10 +165,14 @@ impl<'r> Importer<'r> {
         if let Some(x) = self.with_style(e, "ObjectExportOption") {
             self.object_export_option(&x, &mut it, model_item.self_id().unwrap_or("an item"));
         }
-        // Type on a path.
-        if !matches!(&model_item.kind, craft_idml::model::ItemKind::TextFrame)
-            && let Some(tp) = model_item.text_path()
-        {
+        // Type on a path: a TextPath child holds the story. It may sit on a plain
+        // path (Polygon/GraphicLine) or on an item the converter wrote as a TextFrame, whose
+        // own ParentStory is then an empty story (#3522). We read the TextPath here but don't
+        // commit it yet; read_content will decide whether to use it based on whether the
+        // frame's own ParentStory has text.
+        // Capture the TextPath's story ID for later comparison in read_content.
+        let _textpath_story_self = model_item.text_path().map(|tp| tp.parent_story().unwrap_or("n").to_string());
+        if let Some(tp) = model_item.text_path() {
             let story_self = tp.parent_story().unwrap_or("n").to_string();
             if let Some(story) = self.story_ids.get(&story_self).copied() {
                 let options = TextFrameOptions {
@@ -184,15 +188,34 @@ impl<'r> Importer<'r> {
                     }),
                     ..Default::default()
                 };
+                // Stash the path story and options for read_content to use if the frame's own
+                // story is empty. We do NOT push a thread here for TextFrame because:
+                // - For TextFrame with TextPath, read_content decides: if body text exists, the
+                //   path story is dropped and no thread should exist; if no body text, the thread
+                //   is pushed in the use_path_story branch.
+                // For plain paths (Polygon/GraphicLine), the thread IS needed and is pushed here.
                 it.content = Content::Text(TextFrame { story, options });
-                self.ctx.threads.push((id, story_self, "n".into(), "n".into()));
+                // For plain paths (Polygon/GraphicLine), push the thread now since they don't go
+                // through the TextFrame branch in read_content.
+                if tag != "TextFrame" {
+                    self.ctx.threads.push((
+                        id,
+                        story_self,
+                        model_item.previous_text_frame().unwrap_or("n").to_string(),
+                        model_item.next_text_frame().unwrap_or("n").to_string(),
+                    ));
+                }
             }
         }
         self.read_content(e, &model_item, tag, id, &mut it);
         // A text frame drawn as a slightly slanted rectangle carries the slant in its transform:
         // its text is set in the rectangle and slants with the frame, instead of being cut by
         // the sloped edges as in a shaped frame (#2615).
+        // Skip unslanting for path-text frames (TextPath): their glyphs follow the path, not a
+        // sheared rectangle.
         if tag == "TextFrame"
+            && let Some(tf) = it.text_frame_mut()
+            && tf.options.path.is_none()
             && let Some((rect, slant)) = unslant_text_frame_path(&it.path)
         {
             let back = slant.inverse();
@@ -247,18 +270,6 @@ impl<'r> Importer<'r> {
     fn read_content(&mut self, e: &El, model_item: &craft_idml::model::PageItem, tag: &str, id: ItemId, item: &mut Item) {
         match tag {
             "TextFrame" => {
-                let mut story_self = model_item.parent_story().unwrap_or("n").to_string();
-                let story = match self.story_ids.get(&story_self) {
-                    Some(s) => *s,
-                    None => {
-                        let sid = StoryId(self.alloc());
-                        self.stories.insert(sid, Story::new(sid));
-                        // Threaded by this key (an anchored frame isn't on a spread to find it by).
-                        story_self = format!("#orphan{}", sid.0);
-                        self.story_ids.insert(story_self.clone(), sid);
-                        sid
-                    }
-                };
                 // Options the frame doesn't set come from its object style chain.
                 let style_chain = self.object_style_chain(e);
                 let prefs: Vec<&El> = std::iter::once(e).chain(style_chain.iter()).filter_map(|s| s.find("TextFramePreference")).collect();
@@ -282,7 +293,78 @@ impl<'r> Importer<'r> {
                         });
                     }
                 }
-                item.content = Content::Text(TextFrame { story, options });
+                // Type on a path: the TextPath child (read above) set the story and path
+                // options. Use them only if the frame's own ParentStory is empty; if both have
+                // text, keep the body story (and its thread) and warn about the path text.
+                let mut use_path_story = false;
+                let mut path_from_textpath = None;
+                // story_self is needed for thread registration in both branches
+                let mut story_self = model_item.parent_story().unwrap_or("n").to_string();
+                // The TextPath's story ID was captured earlier when we read the TextPath child.
+                // If it matches the frame's ParentStory, it's the same story (text on path, not
+                // "both body and path text"). Only warn if they're DIFFERENT stories.
+                let textpath_story_self = model_item.text_path().map(|tp| tp.parent_story().unwrap_or("n").to_string());
+                if let Content::Text(tf) = &mut item.content
+                    && tf.options.path.is_some()
+                {
+                    // Check if the frame's own ParentStory has any text content.
+                    // A story ID might be known (in story_ids) but not yet parsed (not in stories)
+                    // if it's a forward reference in the IDML. In that case we treat it as "has text"
+                    // because the text will appear when that story is parsed.
+                    let frame_story_has_text = self
+                        .story_ids
+                        .get(&story_self)
+                        .map(|&sid| {
+                            // If story is already parsed, check if it has text.
+                            // If not yet parsed (forward ref), assume it will have text.
+                            self.stories.get(&sid).map(|s| !s.text.is_empty()).unwrap_or(true)
+                        })
+                        .unwrap_or(false);
+                    // Are the TextPath story and the frame's ParentStory different stories?
+                    let different_stories = textpath_story_self.as_ref().map(|tps| tps != &story_self).unwrap_or(false);
+                    if !frame_story_has_text {
+                        use_path_story = true;
+                    } else if different_stories {
+                        // Only warn if they're actually different stories both containing text.
+                        self.warnings.push(format!(
+                            "IDML: TextFrame {} has both body text and type on path; keeping body text and dropping path text",
+                            model_item.self_id().unwrap_or("an item")
+                        ));
+                    }
+                    // In either case, we want the path options from the TextPath
+                    path_from_textpath = tf.options.path.take();
+                }
+                if use_path_story {
+                    // For path story, we need the TextPath's story_self for the thread
+                    let path_story_self = textpath_story_self.clone().unwrap_or(story_self.clone());
+                    if let Some(tf) = item.text_frame_mut() {
+                        tf.options = TextFrameOptions { path: path_from_textpath, ..options };
+                    }
+                    // Register the path story thread before returning
+                    self.ctx.threads.push((
+                        id,
+                        path_story_self,
+                        model_item.previous_text_frame().unwrap_or("n").to_string(),
+                        model_item.next_text_frame().unwrap_or("n").to_string(),
+                    ));
+                    return;
+                }
+                let story = match self.story_ids.get(&story_self) {
+                    Some(s) => *s,
+                    None => {
+                        let sid = StoryId(self.alloc());
+                        self.stories.insert(sid, Story::new(sid));
+                        // Threaded by this key (an anchored frame isn't on a spread to find it by).
+                        story_self = format!("#orphan{}", sid.0);
+                        self.story_ids.insert(story_self.clone(), sid);
+                        sid
+                    }
+                };
+                // When body text wins over a DIFFERENT path story, path options should NOT be kept.
+                // If it's the SAME story (text on path), keep the path options.
+                let same_story = textpath_story_self.as_ref().map(|tps| tps == &story_self).unwrap_or(false);
+                let final_options = if path_from_textpath.is_some() && !same_story { TextFrameOptions { path: None, ..options } } else { options };
+                item.content = Content::Text(TextFrame { story, options: final_options });
                 self.ctx.threads.push((
                     id,
                     story_self,
