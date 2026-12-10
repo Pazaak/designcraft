@@ -16,7 +16,8 @@ mod edit;
 mod editorial;
 mod endnotes;
 mod export;
-pub(crate) use export::pdf_export_report_with_progress;
+#[cfg(test)]
+pub(crate) use export::options as export_pdf_options;
 pub(crate) use export::print_pdf;
 pub mod export_batch;
 mod file;
