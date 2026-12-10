@@ -519,8 +519,13 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"path": b.path, "styleSource": b.style_source, "documents": docs}))
         }),
-        cmd!(noundo "book.paginate", "Update Numbering", [], None, "{allowOutside?: bool} — each document starts numbering where the previous one ended, and takes its chapter number (automatic: one more than the previous document's; same as previous; or its own start) (files are saved; chapters outside the book's folder only with allowOutside, see book.outsideFolder) → {pages, chapters, outsideFolder}", has_book, |s, p| {
-            paginate(s, p)
+        // Not behind the export lock (`noundo`, not `noundo_mut`): these rewrite chapter files on
+        // disk, not the open document, and `writable_chapter` already refuses a chapter that is
+        // open in the app — an exporting document is open. So an export of another document must
+        // not stop work on an unrelated book, and a book chapter that is exporting is refused
+        // there, by `writable_chapter`, as it always was.
+        cmd!(noundo "book.paginate", "Update Numbering", [], None, "{} — each document starts numbering where the previous one ended, and takes its chapter number (automatic: one more than the previous document's; same as previous; or its own start) (files are saved) → {pages, chapters}", has_book, |s, _| {
+            paginate(s)
         }),
         cmd!(noundo "book.syncStyles", "Synchronize Book", [], None, "{allowOutside?: bool} — paragraph and character styles and swatches of the style source go into every document (by name) (chapters outside the book's folder only with allowOutside, see book.outsideFolder) → {synced, outsideFolder}", has_book, |s, p| {
             sync_styles(s, p)

@@ -203,9 +203,9 @@ pub(super) fn separations_view(app: &mut DesignApp, p: &Value) -> Result<Value, 
     Ok(out)
 }
 
-/// File › Export PDF…: ask for a path, export through `file.exportPdf` and write the bytes with the
-/// platform writer (a download on the web). The name the export writes under is the one the
-/// document's next export proposes (#2712).
+/// File › Export PDF…: ask for a path and export through `file.exportPdf`. On the desktop the
+/// export runs on its own thread and the status bar shows its progress; the engine writes the file.
+/// On the web, which has no threads, the bytes are written with the platform writer (a download).
 pub(crate) fn export_pdf(app: &mut DesignApp, p: &Value) -> Result<Value, String> {
     export_pdf_named(app, p, true)
 }
@@ -234,14 +234,31 @@ pub(super) fn export_pdf_named(app: &mut DesignApp, p: &Value, remember_name: bo
             o.entry("flatten").or_insert(json!(app.ui.flattener));
         }
     }
-    let r = app.run("file.exportPdf", params)?;
-    let bytes = designcraft_engine::cmd::base64_decode(r["base64"].as_str().unwrap_or_default());
-    let w = app.services.write.as_mut().ok_or("no writer")?;
-    w(&path, &bytes)?;
-    // The name this export wrote under is the one the document's next export proposes (#2712); a
-    // write that failed leaves the previous name in place.
-    if remember_name {
-        app.remember_pdf_export_name(&path);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(o) = params.as_object_mut() {
+            o.insert("background".into(), json!(true));
+            o.insert("path".into(), json!(path.clone()));
+        }
+        let r = app.run("file.exportPdf", params)?;
+        let job = r.get("job").and_then(Value::as_u64).ok_or("the export did not start")?;
+        // `DesignApp::run` lists the job for the Exports panel; here only the status line is ours.
+        app.status(crate::i18n::tr(&app.ui.language, "Exporting PDF…"));
+        if let Some(ctx) = &app.egui_ctx {
+            ctx.request_repaint();
+        }
+        Ok(json!({"job": job}))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // The engine has no file system on the web: it returns the bytes and the platform writer
+        // downloads them, so `path` stays out of the params (it was removed above).
+        let r = app.run("file.exportPdf", params)?;
+        let bytes = designcraft_engine::cmd::base64_decode(r["base64"].as_str().unwrap_or_default());
+        match app.services.write.as_mut() {
+            Some(w) => w(&path, &bytes).map(|_| json!({"path": path, "bytes": bytes.len(), "pages": r["pages"], "warnings": r["warnings"]})),
+            None => Err("no writer".into()),
+        }
     }
     let out = json!({"path": path, "bytes": bytes.len(), "pages": r["pages"], "warnings": r["warnings"]});
     show_export_warnings(app, &path, &out);
